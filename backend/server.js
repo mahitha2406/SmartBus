@@ -444,10 +444,40 @@ app.get('/api/admin/students',protect,allow('admin'),asyncRoute(async(_req,res)=
 app.get('/api/health',(_req,res)=>res.json({ok:true,database:mongoose.connection.readyState===1?'connected':'disconnected'}));
 
 app.use((err,_req,res,_next)=>{console.error(err);if(err.code===11000)return res.status(409).json({message:'That bus number or email already exists.'});res.status(500).json({message:err.message||'Server error.'});});
-async function start(){
-  if(!process.env.MONGO_URI||!process.env.JWT_SECRET)throw new Error('MONGO_URI and JWT_SECRET must be set in backend/.env');
-  await mongoose.connect(process.env.MONGO_URI);console.log('MongoDB Connected Successfully!');
-  if(process.env.ADMIN_EMAIL&&process.env.ADMIN_PASSWORD){let admin=await User.findOne({email:process.env.ADMIN_EMAIL.toLowerCase()});if(!admin){admin=await User.create({name:process.env.ADMIN_NAME||'SmartBus Admin',email:process.env.ADMIN_EMAIL,password:await bcrypt.hash(process.env.ADMIN_PASSWORD,12),role:'admin'});console.log('Admin account created.');}else if(admin.role!=='admin'){console.warn('ADMIN_EMAIL already belongs to a non-admin account. Use a separate admin email.');}}
-  const port=process.env.PORT||5000;server.listen(port,'0.0.0.0',()=>console.log(`SmartBus server running on http://localhost:${port}`));
-}
-start().catch(err=>{console.error('Startup failed:',err.message);process.exit(1);});
+const PORT = Number(process.env.PORT) || 10000;
+
+// Start listening immediately
+server.listen(PORT, '0.0.0.0', async () => {
+  console.log(`SmartBus server listening on port ${PORT}`);
+
+  try {
+    if (!process.env.MONGO_URI || !process.env.JWT_SECRET) {
+      throw new Error('MONGO_URI and JWT_SECRET must be set.');
+    }
+
+    await mongoose.connect(process.env.MONGO_URI);
+    console.log('MongoDB Connected Successfully!');
+
+    if (process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD) {
+      let admin = await User.findOne({
+        email: process.env.ADMIN_EMAIL.toLowerCase()
+      });
+
+      if (!admin) {
+        admin = await User.create({
+          name: process.env.ADMIN_NAME || 'SmartBus Admin',
+          email: process.env.ADMIN_EMAIL,
+          password: await bcrypt.hash(process.env.ADMIN_PASSWORD, 12),
+          role: 'admin'
+        });
+
+        console.log('Admin account created.');
+      } else if (admin.role !== 'admin') {
+        console.warn('ADMIN_EMAIL belongs to a non-admin account.');
+      }
+    }
+
+  } catch (err) {
+    console.error('Startup failed:', err);
+  }
+});
