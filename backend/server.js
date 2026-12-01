@@ -59,90 +59,275 @@ app.patch('/api/notifications/:id/read',protect,asyncRoute(async(req,res)=>{
   const n=await Notification.findByIdAndUpdate(req.params.id,{read:true},{new:true}); res.json(n);
 }));
 
-app.get('/api/driver/my-bus',protect,allow('driver'),asyncRoute(async(req,res)=>{
-  const bus=await Bus.findOne({assignedDriver:req.user._id}).populate('assignedDriver','name phone'); res.json(bus);
-}));
-app.post('/api/driver/trip/start',protect,allow('driver'),asyncRoute(async(req,res)=>{
-  const bus=await Bus.findOne({assignedDriver:req.user._id}); if(!bus)return res.status(404).json({message:'No bus is assigned to your account.'});
-  const active=await Trip.findOne({bus:bus._id,status:'Active'}); if(active)return res.status(409).json({message:'A trip is already active for this bus.'});
-  const trip=await Trip.create({bus:bus._id,driver:req.user._id}); bus.tripActive=true; bus.status='On Route'; await bus.save();
-  await publishNotice({bus:bus._id,title:`${bus.busNumber} trip started`,message:`Your bus ${bus.busNumber} has started its trip.`,type:'success'});
-  io.emit('tripUpdate',{busId:String(bus._id),tripActive:true,status:bus.status}); res.status(201).json({trip,bus});
-}));
-app.post('/api/driver/location',protect,allow('driver'),asyncRoute(async(req,res)=>{
-  const {latitude,longitude,accuracy}=req.body;
-  if(!Number.isFinite(latitude)||!Number.isFinite(longitude)||latitude < -90||latitude>90||longitude < -180||longitude>180)return res.status(400).json({message:'Valid GPS coordinates are required.'});
-  const bus=await Bus.findOne({assignedDriver:req.user._id}); if(!bus)return res.status(404).json({message:'No bus is assigned to you.'});
-  if(!bus.tripActive)return res.status(400).json({message:'Start your trip before sharing GPS.'});
-  bus.location={latitude,longitude,accuracy}; bus.lastGpsAt=new Date();
-  // College destination coordinates
-const collegeLocation = [12.8698, 80.2206];
+// Find the bus connected to the driver's active trip first.
+// If there is no active trip, find the driver's assigned bus.
+async function getDriverBus(driverId) {
+  const activeTrip = await Trip.findOne({
+    driver: driverId,
+    status: 'Active'
+  }).sort({ startedAt: -1 });
 
-// Route stops with actual GPS coordinates
-const stops = (bus.routeStops || []).filter(
-  s => Number.isFinite(s.latitude) &&
-       Number.isFinite(s.longitude)
-);
+  if (activeTrip) {
+    const activeBus = await Bus.findById(activeTrip.bus)
+      .populate('assignedDriver', 'name phone');
 
-// Detect nearby stops
-let nearest = null;
-let nearestDistance = Infinity;
-
-for (const stop of stops) {
-  const distance = haversine(
-    [latitude, longitude],
-    [stop.latitude, stop.longitude]
-  );
-
-  if (distance < nearestDistance) {
-    nearestDistance = distance;
-    nearest = stop;
+    if (activeBus) return activeBus;
   }
+
+  return await Bus.findOne({
+    assignedDriver: driverId
+  }).populate('assignedDriver', 'name phone');
 }
 
-// Stop arrival notification
-if (
-  nearest &&
-  nearestDistance <= 0.15 &&
-  bus.lastReachedStop !== nearest.name
-) {
-  bus.lastReachedStop = nearest.name;
+
+// DRIVER: GET MY BUS
+app.get('/api/driver/my-bus', protect, allow('driver'), asyncRoute(async (req, res) => {
+  const bus = await getDriverBus(req.user._id);
+  res.json(bus);
+}));
+
+
+// DRIVER: START TRIP
+app.post('/api/driver/trip/start', protect, allow('driver'), asyncRoute(async (req, res) => {
+
+  const existingTrip = await Trip.findOne({
+    driver: req.user._id,
+    status: 'Active'
+  });
+
+  if (existingTrip) {
+    return res.status(409).json({
+      message: 'You already have an active trip.'
+    });
+  }
+
+  const bus = await Bus.findOne({
+    assignedDriver: req.user._id
+  });
+
+  if (!bus) {
+    return res.status(404).json({
+      message: 'No bus is assigned to your account.'
+    });
+  }
+
+  const activeBusTrip = await Trip.findOne({
+    bus: bus._id,
+    status: 'Active'
+  });
+
+  if (activeBusTrip) {
+    return res.status(409).json({
+      message: 'A trip is already active for this bus.'
+    });
+  }
+
+  const trip = await Trip.create({
+    bus: bus._id,
+    driver: req.user._id
+  });
+
+  bus.tripActive = true;
+  bus.status = 'On Route';
+
+  await bus.save();
 
   await publishNotice({
     bus: bus._id,
-    title: 'Bus reached a stop',
-    message: `${bus.busNumber} has reached ${nearest.name}.`,
+    title: `${bus.busNumber} trip started`,
+    message: `Your bus ${bus.busNumber} has started its trip.`,
     type: 'success'
   });
-}
 
-// Calculate ETA to Sathyabama University
-const currentLocation = [latitude, longitude];
+  io.emit('tripUpdate', {
+    busId: String(bus._id),
+    tripActive: true,
+    status: bus.status
+  });
 
-const distanceToCollege = haversine(
-  currentLocation,
-  collegeLocation
-);
+  res.status(201).json({ trip, bus });
+}));
 
-// Approximate speed: 25 km/hour
-const estimatedSpeed = 25;
 
-bus.estimatedArrivalMinutes = Math.max(
-  1,
-  Math.round((distanceToCollege / estimatedSpeed) * 60)
-);
+// DRIVER: SHARE GPS LOCATION
+app.post('/api/driver/location', protect, allow('driver'), asyncRoute(async (req, res) => {
+
+  const { latitude, longitude, accuracy } = req.body;
+
+  if (
+    !Number.isFinite(latitude) ||
+    !Number.isFinite(longitude) ||
+    latitude < -90 ||
+    latitude > 90 ||
+    longitude < -180 ||
+    longitude > 180
+  ) {
+    return res.status(400).json({
+      message: 'Valid GPS coordinates are required.'
+    });
+  }
+
+  const activeTrip = await Trip.findOne({
+    driver: req.user._id,
+    status: 'Active'
+  }).sort({ startedAt: -1 });
+
+  let bus;
+
+  if (activeTrip) {
+    bus = await Bus.findById(activeTrip.bus);
+  } else {
+    bus = await Bus.findOne({
+      assignedDriver: req.user._id
+    });
+  }
+
+  if (!bus) {
+    return res.status(404).json({
+      message: 'No bus is assigned to you.'
+    });
+  }
+
+  if (!bus.tripActive) {
+    return res.status(400).json({
+      message: 'Start your trip before sharing GPS.'
+    });
+  }
+
+  bus.location = {
+    latitude,
+    longitude,
+    accuracy
+  };
+
+  bus.lastGpsAt = new Date();
+
+  const collegeLocation = [12.8698, 80.2206];
+
+  const stops = (bus.routeStops || []).filter(
+    s =>
+      Number.isFinite(s.latitude) &&
+      Number.isFinite(s.longitude)
+  );
+
+  let nearest = null;
+  let nearestDistance = Infinity;
+
+  for (const stop of stops) {
+    const distance = haversine(
+      [latitude, longitude],
+      [stop.latitude, stop.longitude]
+    );
+
+    if (distance < nearestDistance) {
+      nearestDistance = distance;
+      nearest = stop;
+    }
+  }
+
+  if (
+    nearest &&
+    nearestDistance <= 0.15 &&
+    bus.lastReachedStop !== nearest.name
+  ) {
+    bus.lastReachedStop = nearest.name;
+
+    await publishNotice({
+      bus: bus._id,
+      title: 'Bus reached a stop',
+      message: `${bus.busNumber} has reached ${nearest.name}.`,
+      type: 'success'
+    });
+  }
+
+  const currentLocation = [latitude, longitude];
+
+  const distanceToCollege = haversine(
+    currentLocation,
+    collegeLocation
+  );
+
+  const estimatedSpeed = 25;
+
+  bus.estimatedArrivalMinutes = Math.max(
+    1,
+    Math.round((distanceToCollege / estimatedSpeed) * 60)
+  );
+
   await bus.save();
 
-  const payload={busId:String(bus._id),busNumber:bus.busNumber,location:bus.location,lastGpsAt:bus.lastGpsAt,estimatedArrivalMinutes:bus.estimatedArrivalMinutes,status:bus.status};
-  io.emit('busLocation',payload); res.json({message:'GPS location updated.',bus});
+  const payload = {
+    busId: String(bus._id),
+    busNumber: bus.busNumber,
+    location: bus.location,
+    lastGpsAt: bus.lastGpsAt,
+    estimatedArrivalMinutes: bus.estimatedArrivalMinutes,
+    status: bus.status
+  };
+
+  io.emit('busLocation', payload);
+
+  res.json({
+    message: 'GPS location updated.',
+    bus
+  });
 }));
-app.post('/api/driver/trip/end',protect,allow('driver'),asyncRoute(async(req,res)=>{
-  const bus=await Bus.findOne({assignedDriver:req.user._id}); if(!bus)return res.status(404).json({message:'No assigned bus found.'});
-  const trip=await Trip.findOne({bus:bus._id,driver:req.user._id,status:'Active'}); if(!trip)return res.status(400).json({message:'There is no active trip to end.'});
-  trip.status='Completed';trip.endedAt=new Date();if(bus.location?.latitude!=null)trip.endLocation=bus.location;await trip.save();
-  bus.tripActive=false;bus.status='Completed';await bus.save();
-  await publishNotice({bus:bus._id,title:`${bus.busNumber} trip completed`,message:`${bus.busNumber} has completed its trip.`,type:'info'});
-  io.emit('tripUpdate',{busId:String(bus._id),tripActive:false,status:bus.status});res.json({message:'Trip ended successfully.',trip,bus});
+
+
+// DRIVER: END ACTIVE TRIP
+app.post('/api/driver/trip/end', protect, allow('driver'), asyncRoute(async (req, res) => {
+
+  const trip = await Trip.findOne({
+    driver: req.user._id,
+    status: 'Active'
+  }).sort({ startedAt: -1 });
+
+  if (!trip) {
+    return res.status(400).json({
+      message: 'There is no active trip to end.'
+    });
+  }
+
+  const bus = await Bus.findById(trip.bus);
+
+  if (!bus) {
+    return res.status(404).json({
+      message: 'The bus connected to this trip was not found.'
+    });
+  }
+
+  trip.status = 'Completed';
+  trip.endedAt = new Date();
+
+  if (bus.location?.latitude != null) {
+    trip.endLocation = bus.location;
+  }
+
+  await trip.save();
+
+  bus.tripActive = false;
+  bus.status = 'Completed';
+
+  await bus.save();
+
+  await publishNotice({
+    bus: bus._id,
+    title: `${bus.busNumber} trip completed`,
+    message: `${bus.busNumber} has completed its trip.`,
+    type: 'info'
+  });
+
+  io.emit('tripUpdate', {
+    busId: String(bus._id),
+    tripActive: false,
+    status: bus.status
+  });
+
+  res.json({
+    message: 'Trip ended successfully.',
+    trip,
+    bus
+  });
 }));
 
 app.get('/api/admin/data',protect,allow('admin'),asyncRoute(async(_req,res)=>{
@@ -170,14 +355,90 @@ app.post('/api/admin/drivers',protect,allow('admin'),asyncRoute(async(req,res)=>
 app.put('/api/admin/drivers/:id',protect,allow('admin'),asyncRoute(async(req,res)=>{
   const driver=await User.findOneAndUpdate({_id:req.params.id,role:'driver'},{$set:{name:req.body.name,phone:req.body.phone,active:req.body.active!==false}},{new:true}).select('-password');if(!driver)return res.status(404).json({message:'Driver not found.'});res.json(driver);
 }));
-app.post('/api/admin/buses/:id/assign',protect,allow('admin'),asyncRoute(async(req,res)=>{
-  const {driverId}=req.body;const bus=await Bus.findById(req.params.id);if(!bus)return res.status(404).json({message:'Bus not found.'});
-  if(bus.tripActive)return res.status(409).json({message:'Cannot reassign a bus while its trip is active.'});
-  if(bus.assignedDriver)await User.findByIdAndUpdate(bus.assignedDriver,{$set:{assignedBus:null}});
-  const driver=driverId?await User.findOne({_id:driverId,role:'driver'}):null;if(driverId&&!driver)return res.status(404).json({message:'Driver not found.'});
-  if(driver){if(driver.assignedBus)await Bus.findByIdAndUpdate(driver.assignedBus,{$set:{assignedDriver:null}});driver.assignedBus=bus._id;await driver.save();}
-  bus.assignedDriver=driver?driver._id:null;await bus.save();res.json(await bus.populate('assignedDriver','name email phone'));
+app.post('/api/admin/buses/:id/assign', protect, allow('admin'), asyncRoute(async (req, res) => {
+  const { driverId } = req.body;
+
+  const bus = await Bus.findById(req.params.id);
+  if (!bus) {
+    return res.status(404).json({ message: 'Bus not found.' });
+  }
+
+  const activeTrip = await Trip.findOne({
+    bus: bus._id,
+    status: 'Active'
+  });
+
+  // An active trip can only be assigned back to its original driver.
+  if (activeTrip) {
+    if (!driverId || String(activeTrip.driver) !== String(driverId)) {
+      return res.status(409).json({
+        message: 'This bus has an active trip. Only its original driver can be restored.'
+      });
+    }
+  }
+
+  const driver = driverId
+    ? await User.findOne({ _id: driverId, role: 'driver' })
+    : null;
+
+  if (driverId && !driver) {
+    return res.status(404).json({ message: 'Driver not found.' });
+  }
+
+  if (driver) {
+    // Do not move a driver who has an active trip on another bus.
+    const driverActiveTrip = await Trip.findOne({
+      driver: driver._id,
+      status: 'Active'
+    });
+
+    if (
+      driverActiveTrip &&
+      String(driverActiveTrip.bus) !== String(bus._id)
+    ) {
+      return res.status(409).json({
+        message: 'This driver has an active trip on another bus.'
+      });
+    }
+
+    // Remove the driver's previous bus assignment.
+    if (driver.assignedBus && String(driver.assignedBus) !== String(bus._id)) {
+      await Bus.findByIdAndUpdate(
+        driver.assignedBus,
+        { $set: { assignedDriver: null } }
+      );
+    }
+
+    driver.assignedBus = bus._id;
+    await driver.save();
+  }
+
+  // Clear the previous driver relationship if necessary.
+  if (
+    bus.assignedDriver &&
+    String(bus.assignedDriver) !== String(driver?._id)
+  ) {
+    await User.findByIdAndUpdate(
+      bus.assignedDriver,
+      { $set: { assignedBus: null } }
+    );
+  }
+
+  bus.assignedDriver = driver ? driver._id : null;
+
+  // Preserve the active trip's status.
+  if (activeTrip) {
+    bus.tripActive = true;
+    bus.status = 'On Route';
+  }
+
+  await bus.save();
+
+  res.json(
+    await bus.populate('assignedDriver', 'name email phone')
+  );
 }));
+
 app.get('/api/admin/trips',protect,allow('admin'),asyncRoute(async(_req,res)=>res.json(await Trip.find().populate('bus','busNumber route').populate('driver','name email').sort({createdAt:-1}).limit(200))));
 app.get('/api/admin/students',protect,allow('admin'),asyncRoute(async(_req,res)=>res.json(await User.find({role:'student'}).select('-password').sort({createdAt:-1}))));
 app.get('/api/health',(_req,res)=>res.json({ok:true,database:mongoose.connection.readyState===1?'connected':'disconnected'}));
